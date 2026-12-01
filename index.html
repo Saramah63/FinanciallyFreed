@@ -219,13 +219,120 @@ function icon(i){const shapes=['<circle cx="35" cy="28" r="21"/><path d="M12 28h
 function round(){locked=false;let i=session.choices.length,r=E.rounds[i],order=[0,1,2].sort(()=>Math.random()-.5);root.innerHTML='<div class="wrap round"><div class="top">'+logo+'<strong id="ffc-wallet">WALLET €'+session.wallet+'</strong><strong id="ffc-happiness">HAPPINESS '+session.happiness+'</strong><strong>'+(session.practice?'PRACTICE':'<span id="ffc-time">'+Math.max(0,Math.ceil((session.deadline-Date.now())/1000))+'</span> SEC')+'</strong><strong>ROUND '+(i+1)+'/5</strong></div><div class="meter"><span style="width:'+session.happiness+'%"></span></div>'+pigMarkup+'<h2>'+r.title+'</h2><p>'+r.prompt+'</p><p class="message" aria-live="polite"></p><div class="choices">'+order.map(n=>'<button class="choice" data-choice="'+n+'">'+icon(i,n)+'<strong>'+esc(r.choices[n][0])+'</strong>€'+r.choices[n][1]+'</button>').join('')+'</div></div>';root.querySelectorAll('[data-choice]').forEach(b=>b.onclick=()=>choose(+b.dataset.choice))}
 function choose(n){if(locked||(!session.practice&&Date.now()>=session.deadline))return;locked=true;session.remainingAtChoice=Math.max(0,session.deadline-Date.now());let c=E.rounds[session.choices.length].choices[n];root.querySelectorAll('[data-choice]').forEach(b=>{b.disabled=true;if(Number(b.dataset.choice)===n)b.classList.add('ffc-selected')});session.choices.push(n);session.wallet-=c[1];session.happiness=Math.max(0,Math.min(100,session.happiness+c[2]));root.querySelector('#ffc-wallet').textContent='WALLET €'+session.wallet;root.querySelector('#ffc-happiness').textContent='HAPPINESS '+session.happiness;root.querySelector('.meter span').style.width=session.happiness+'%';root.querySelector('.message').textContent='−€'+c[1]+' · happiness '+(c[2]>=0?'+':'')+c[2]+' · Nice choice!';if(session.choices.length===5)clearInterval(timer);setTimeout(async()=>{const error=await session.pendingDecision;if(error){clearInterval(timer);alert('Connection interrupted. The decision may have been recorded. Please check the leaderboard or start a new game.');home();return}if(session.choices.length===5)finish();else{if(!session.practice){const wait=Math.max(0,(session.serverReadyAt||0)-performance.now());if(wait)await new Promise(resolve=>setTimeout(resolve,wait));session.deadline=Date.now()+session.remainingAtChoice}round()}},2000)}
 function expired(){clearInterval(timer);root.innerHTML='<div class="wrap hero">'+logo+pigMarkup+'<h1>Time is up!</h1><p>Five decisions are needed for the leaderboard.</p><button type="button" data-view="leaderboard">VIEW LEADERBOARD</button><a href="./">BACK TO HOME</a><button id="ffc-next">NEXT PLAYER</button></div>';root.querySelector('#ffc-next').onclick=home}
+/* Decision insight only: compare each selected option with another option in
+   the same scenario, holding all four other decisions fixed. */
+function decisionInsight(choices,result,isRecord){
+ const actions=[
+  ['cooking dinner','ordering pizza','skipping dinner'],
+  ['repairing your phone','buying a new phone','keeping your phone'],
+  ['having a game night','going to a concert','staying home'],
+  ['repairing your bicycle','taking the bus','walking'],
+  ['taking a day trip','taking a big holiday','saving for later']
+ ];
+ const clamp=n=>Math.max(0,Math.min(100,n));
+ let running=50;
+ const personality=isRecord?'legend':result.wallet<100?'survivor':result.happiness>=80&&result.wallet<250?'adventure':result.wallet>=350?'boss':'ninja';
+ const candidates=choices.map((selected,i)=>{
+  const options=E.rounds[i].choices,cost=options[selected][1],change=options[selected][2];
+  const actualDelta=clamp(running+change)-running;running=clamp(running+change);
+  const alternative=i===1&&selected===1?0:[0,1,2].filter(n=>n!==selected).sort((a,b)=>Math.abs(options[b][1]-cost)-Math.abs(options[a][1]-cost)||a-b)[0];
+  const counterfactual=choices.slice();counterfactual[i]=alternative;
+  const happinessDifference=result.happiness-E.score(counterfactual).happiness;
+  const costDifference=cost-options[alternative][1];
+  let weight=Math.abs(costDifference)/10+Math.abs(happinessDifference)*1.5;
+  if(result.wallet<0&&cost>0)weight+=cost/5;
+  if(result.happiness<50&&actualDelta<0)weight+=Math.abs(actualDelta)*3;
+  if((i===1||i===3)&&cost>0)weight+=3;
+  if(personality==='adventure'&&(i===2||i===4))weight+=4;
+  if(personality==='boss'&&costDifference<0)weight+=2;
+  return {i,selected,alternative,cost,costDifference,happinessDifference,actualDelta,weight};
+ });
+ candidates.sort((a,b)=>b.weight-a.weight||a.i-b.i);
+
+ const phone=candidates.find(x=>x.i===1),spent=500-result.wallet;
+ let text,rule;
+ if(choices[1]===1&&phone.happinessDifference===0){
+  rule='phone_same';
+  text='Your new phone was a major game expense. With all other choices unchanged, repairing it would have saved €255 without changing your final game happiness.';
+ }else if(result.wallet<0&&choices[1]===1&&choices[4]===1){
+  rule='over_phone_holiday';
+  text='A new phone and a big holiday were major costs in your game. Together with your other choices, they exceeded the starting budget, showing how separate expenses can add up.';
+ }else if(result.wallet<0&&choices[1]===1){
+  rule='over_phone';
+  text='The new phone was your largest game expense. Combined with your other choices, the costs exceeded the starting budget, illustrating how one large purchase can affect what remains.';
+ }else if(result.wallet<0&&choices[4]===1){
+  rule='over_holiday';
+  text='Your big holiday was one of several costs in the game. Together, the choices exceeded the starting budget, showing how individual expenses can build into a larger total.';
+ }else if(result.wallet<0){
+  rule='over_other';
+  text='Several of your game choices involved spending, and their combined cost exceeded the starting budget. Looking at decisions together reveals an effect that one purchase alone might not show.';
+ }else if(spent===0){
+  rule='all_free';
+  text='You chose the no-cost option in every round, preserving the game budget. Several of those choices lowered game happiness, showing that keeping money can involve other trade-offs.';
+ }else if(result.wallet>=350&&result.happiness<50){
+  rule='save_low';
+  text='You kept much of the game budget, while final happiness ended below its starting level. The game illustrates how keeping money and choosing enjoyable options can sometimes compete.';
+ }else if(choices[1]===0&&choices[3]===0){
+  rule='two_repairs';
+  text='You repaired both the phone and bicycle when unexpected costs appeared. Repairing the phone cost less than replacing it, while the bicycle repair cost more than the other travel options.';
+ }else if(choices[2]===1&&choices[4]===1){
+  rule='concert_holiday';
+  text='Your game included both a concert and a big holiday. These experiences used part of the budget, leaving less money available for the other choices in the game.';
+ }else if(choices[2]===1&&choices[4]===2){
+  rule='concert_save';
+  text='You chose a concert while saving rather than taking a holiday. This combination shows how spending on one experience can sit alongside keeping money available for other choices.';
+ }else if(choices[2]===0&&choices[4]===0){
+  rule='small_experiences';
+  text='A game night and a day trip cost less than the concert and big holiday alternatives. Your choices show how smaller experiences can leave more room in the game budget.';
+ }else if(choices[1]===1&&choices[2]===0){
+  rule='phone_game_night';
+  text='A new phone was your largest expense, while game night cost less than the concert. This mix shows how spending more in one area can sit alongside a cheaper alternative elsewhere.';
+ }else if(choices[1]===0&&choices[4]===1){
+  rule='repair_holiday';
+  text='You chose phone repair and a big holiday in the same game. Spending less on the phone than a replacement left more of the budget available for your other choices.';
+ }else if(result.wallet>=350&&result.happiness>=80){
+  rule='high_happy';
+  text='Your choices left a substantial part of the budget and ended with high game happiness. This combination shows that some lower-cost choices can still contribute to the game’s happiness score.';
+ }else if(choices[4]===1){
+  rule='holiday';
+  text='You included a big holiday among your game decisions. That experience used more of the budget than a day trip, leaving less money available for the other choices.';
+ }else if(choices[2]===0&&choices[4]===2){
+  rule='night_save';
+  text='You chose a game night and saved rather than taking a holiday. The game night cost less than a concert, leaving more of the budget for other choices.';
+ }else if(choices[1]===2&&choices[4]===2){
+  rule='keep_save';
+  text='Keeping the phone and saving instead of taking a holiday left those parts of the game budget unspent. Other choices still affected the final happiness score and remaining money.';
+ }else if(result.happiness>=80&&result.wallet>=200){
+  rule='balanced_high';
+  text='Your decisions left money in the game budget while final happiness ended high. This outcome reflects a mix of costs and happiness changes across the five choices.';
+ }else if(result.happiness<50){
+  rule='low_happy';
+  text='The happiness changes from your five choices left final game happiness below its starting level. Some lower-cost options trade a smaller bill for less game happiness.';
+ }else if(choices[1]===2&&choices[3]===2){
+  rule='keep_walk';
+  text='Keeping the phone and walking avoided two repair costs in the game. Both choices reduced game happiness when selected, showing that no-cost options can have other consequences.';
+ }else if(choices[0]===0&&choices[2]===0){
+  rule='cook_game_night';
+  text='Cooking dinner and choosing game night cost less than pizza and a concert. These lower-cost alternatives left more of the game budget for the remaining decisions.';
+ }else if(choices[1]===0&&choices[3]===1){
+  rule='repair_bus';
+  text='You repaired the phone and took the bus after the bicycle broke. Both cost less than the most expensive option in their scenarios, leaving more money for other choices.';
+ }else if(choices[0]===1&&choices[2]===2){
+  rule='pizza_home';
+  text='You ordered pizza but stayed home at the weekend. Spending on one option and choosing a no-cost alternative elsewhere shaped the money left for the rest of the game.';
+ }else{
+  rule='mixed';
+  text='Your five decisions combined different costs and happiness changes. The game shows how a choice in one situation can affect the money available for choices later on.';
+ }
+ return text;
+}
 function finish(){
  let result=E.score(session.choices),d=E.read(),before=valid(d).filter(x=>x.id!==session.id),record=!before.length||result.score>before[0].score;
  if(!session.practice&&!d.results.some(x=>x.id===session.id)){d.results.push({...result,id:session.id,name:session.name,choices:session.choices,completedAt:new Date().toISOString(),durationMs:Date.now()-session.startedAt,valid:true});E.write(d)}
  let ranks=valid(d),my=ranks.find(x=>x.id===session.id),vote='';
  try{let u=new URL(d.settings.votingUrl);if(['http:','https:'].includes(u.protocol))vote='<a id="ffc-vote" href="'+esc(u.href)+'" target="_blank" rel="noopener">VOTE FOR OUR PROJECT</a>'}catch(e){}
  const spent=500-result.wallet,remainingPct=Math.round(result.wallet/500*100),moneyBar=Math.max(0,Math.min(100,remainingPct)),change=result.happiness-50;
- const insight=result.wallet<0?'Your choices spent €'+spent+', leaving a negative balance. The happiness changes reflect this game’s fictional rules.':result.happiness>=50?'Your choices spent €'+spent+' and left €'+result.wallet+'. In this game, those choices also '+(change===0?'kept happiness at its starting level':'raised happiness by '+change+' points')+'.':'Your choices spent €'+spent+' and left €'+result.wallet+'. In this game, happiness ended '+Math.abs(change)+' points below its starting level.';
+ const insight=decisionInsight(session.choices,result,record&&!session.practice);
  root.innerHTML='<div class="wrap hero ffc-results ffc-results-v2">'+logo+pigMarkup+(record&&!session.practice?'<p class="ffc-record">NEW HIGH SCORE!</p>':'')+'<p class="ffc-result-player">'+esc(session.name)+'</p><div class="ffc-result-score"><span>YOUR SCORE</span><strong>'+result.score+'</strong><span>'+(my?'RANK #'+my.rank:'PRACTICE · NOT RANKED')+'</span></div><div class="ffc-result-metrics"><section class="ffc-result-metric"><div class="ffc-metric-head"><h3>Money Left</h3><strong>€'+result.wallet+'</strong></div><div class="ffc-result-track"><span class="ffc-result-fill ffc-money-fill" style="width:'+moneyBar+'%"></span></div><p>Spent €'+spent+' · '+remainingPct+'% of €500 remaining'+(result.wallet<0?' (bar shown at 0%)':'')+'</p></section><section class="ffc-result-metric"><div class="ffc-metric-head"><h3>Happiness</h3><strong>'+result.happiness+' / 100</strong></div><div class="ffc-result-track"><span class="ffc-result-fill ffc-happy-fill" style="width:'+result.happiness+'%"></span></div><p>'+(change>0?'+':'')+change+' from the starting 50</p></section></div><p class="ffc-insight">'+esc(insight)+'</p><div class="actions ffc-result-actions"><button type="button" data-view="leaderboard">VIEW LEADERBOARD</button><button id="ffc-next" class="secondary">PLAY AGAIN</button>'+ffcProductLink()+vote+'</div><details class="ffc-result-feedback"><summary>Optional: share your feedback</summary><p>Would seeing the future impact of your spending help you make better financial decisions?</p><div class="actions"><button data-feedback="definitely">Definitely</button><button data-feedback="maybe">Maybe</button><button data-feedback="notReally">Not really</button><button class="secondary" data-feedback="skip">Skip</button></div></details><div class="ffc-result-brand"><h2>That was a game. Life isn&#39;t.</h2><p>Explore the consequences of your real financial decisions before making them.</p><p>YOUR MONEY. YOUR RULES. YOUR FUTURE.</p></div></div>';
  root.querySelector('#ffc-next').onclick=home;
  root.querySelectorAll('[data-feedback]').forEach(b=>b.onclick=()=>{let k=b.dataset.feedback;if(k!=='skip'){let x=E.read();x.feedback[k]++;E.write(x)}b.parentElement.innerHTML='Thank you!'});
